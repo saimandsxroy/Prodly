@@ -3,16 +3,17 @@ package com.cloudforge.controlplane.api;
 import com.cloudforge.controlplane.domain.DagNodeEntity;
 import com.cloudforge.controlplane.domain.DagRunEntity;
 import com.cloudforge.controlplane.domain.DeploymentEntity;
+import com.cloudforge.controlplane.domain.DeploymentLogEntity;
 import com.cloudforge.controlplane.domain.ResourceNotFoundException;
 import com.cloudforge.controlplane.orchestrator.DagOrchestratorService;
 import com.cloudforge.controlplane.orchestrator.DagPipelineDefinition;
 import com.cloudforge.controlplane.repository.DagNodeRepository;
 import com.cloudforge.controlplane.repository.DagRunRepository;
 import com.cloudforge.controlplane.repository.DeploymentRepository;
+import com.cloudforge.controlplane.streaming.DeploymentLogService;
 import com.cloudforge.controlplane.streaming.SseStreamService;
-import com.cloudforge.fluxcore.dag.DagGraph;
+import com.cloudforge.fluxcore.dag.DagDependencyResolver;
 import com.cloudforge.fluxcore.dag.DagNode;
-import com.cloudforge.fluxcore.dag.KahnTopologicalScheduler;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import org.springframework.http.HttpStatus;
@@ -23,6 +24,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -60,6 +62,20 @@ public class DeploymentController {
             String status,
             long criticalPathMs,
             List<List<String>> executionWaves
+    ) {
+    }
+
+    public record RollbackRequest(
+            UUID targetDeploymentId
+    ) {
+    }
+
+    public record RollbackResponse(
+            UUID deploymentId,
+            UUID dagRunId,
+            UUID rollbackTargetDeploymentId,
+            String status,
+            String targetImageTag
     ) {
     }
 
@@ -107,6 +123,9 @@ public class DeploymentController {
             String branch,
             String status,
             String activeUrl,
+            String imageTag,
+            String previousImageTag,
+            UUID rollbackTargetDeploymentId,
             UUID dagRunId,
             String dagRunStatus,
             long criticalPathMs,
@@ -116,10 +135,32 @@ public class DeploymentController {
     ) {
     }
 
+    public record DeploymentLogView(
+            Long id,
+            UUID deploymentId,
+            UUID nodeId,
+            String stepType,
+            String level,
+            String message,
+            Instant createdAt
+    ) {
+        static DeploymentLogView from(DeploymentLogEntity entity) {
+            return new DeploymentLogView(
+                    entity.getId(),
+                    entity.getDeploymentId(),
+                    entity.getNodeId(),
+                    entity.getStepType(),
+                    entity.getLevel(),
+                    entity.getMessage(),
+                    entity.getCreatedAt());
+        }
+    }
+
     private final DagOrchestratorService orchestratorService;
     private final DeploymentRepository deploymentRepository;
     private final DagRunRepository dagRunRepository;
     private final DagNodeRepository dagNodeRepository;
+    private final DeploymentLogService deploymentLogService;
     private final SseStreamService sseStreamService;
 
     public DeploymentController(
@@ -127,11 +168,13 @@ public class DeploymentController {
             DeploymentRepository deploymentRepository,
             DagRunRepository dagRunRepository,
             DagNodeRepository dagNodeRepository,
+            DeploymentLogService deploymentLogService,
             SseStreamService sseStreamService) {
         this.orchestratorService = orchestratorService;
         this.deploymentRepository = deploymentRepository;
         this.dagRunRepository = dagRunRepository;
         this.dagNodeRepository = dagNodeRepository;
+        this.deploymentLogService = deploymentLogService;
         this.sseStreamService = sseStreamService;
     }
 
@@ -163,9 +206,37 @@ public class DeploymentController {
                 result.executionWaves()));
     }
 
+    @PostMapping("/{id}/rollback")
+    public ResponseEntity<RollbackResponse> rollbackDeployment(
+            @PathVariable("id") UUID deploymentId,
+            @RequestBody(required = false) RollbackRequest request) {
+        UUID targetId = request != null ? request.targetDeploymentId() : null;
+        DagOrchestratorService.ManualRollbackResult result = orchestratorService.triggerManualRollback(
+                deploymentId, targetId);
+
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(new RollbackResponse(
+                result.deploymentId(),
+                result.dagRunId(),
+                result.rollbackTargetDeploymentId(),
+                result.status(),
+                result.targetImageTag()));
+    }
+
     @GetMapping("/{id}")
     public DeploymentDetailResponse getDeployment(@PathVariable("id") UUID deploymentId) {
         return buildDeploymentView(deploymentId);
+    }
+
+    @GetMapping("/{id}/logs")
+    public List<DeploymentLogView> getDeploymentLogs(
+            @PathVariable("id") UUID deploymentId,
+            @RequestParam(name = "afterId", defaultValue = "0") long afterId,
+            @RequestParam(name = "limit", defaultValue = "500") int limit) {
+        deploymentRepository.findById(deploymentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Deployment not found: " + deploymentId));
+        return deploymentLogService.getLogs(deploymentId, afterId, limit).stream()
+                .map(DeploymentLogView::from)
+                .toList();
     }
 
     @GetMapping(value = "/{id}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -194,6 +265,9 @@ public class DeploymentController {
                 deployment.getBranch(),
                 deployment.getStatus(),
                 deployment.getActiveUrl(),
+                deployment.getImageTag(),
+                deployment.getPreviousImageTag(),
+                deployment.getRollbackTargetDeploymentId(),
                 dagRun != null ? dagRun.getId() : null,
                 dagRun != null ? dagRun.getStatus() : null,
                 dagRun != null ? dagRun.getCriticalPathMs() : 0L,
@@ -217,14 +291,12 @@ public class DeploymentController {
                         e.getEstimatedDurationMs(),
                         Set.copyOf(e.getDependsOn())));
             }
-            List<List<String>> waves = KahnTopologicalScheduler.computeExecutionWaves(DagGraph.fromNodes(fluxNodes));
+            List<String> topoKeys = DagDependencyResolver.topologicalOrder(fluxNodes);
             List<DagNodeView> ordered = new ArrayList<>(entities.size());
-            for (List<String> wave : waves) {
-                for (String key : wave) {
-                    DagNodeEntity entity = byKey.get(key);
-                    if (entity != null) {
-                        ordered.add(DagNodeView.from(entity));
-                    }
+            for (String key : topoKeys) {
+                DagNodeEntity entity = byKey.get(key);
+                if (entity != null) {
+                    ordered.add(DagNodeView.from(entity));
                 }
             }
             return ordered;
