@@ -8,6 +8,7 @@
             <includeMdcKeyName>traceId</includeMdcKeyName>
             <includeMdcKeyName>deploymentId</includeMdcKeyName>
             <includeMdcKeyName>workerId</includeMdcKeyName>
+            <includeMdcKeyName>userId</includeMdcKeyName>
             <includeMdcKeyName>spanId</includeMdcKeyName>
         </encoder>
     </appender>

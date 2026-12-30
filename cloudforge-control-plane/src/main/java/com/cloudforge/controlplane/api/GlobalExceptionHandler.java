@@ -2,6 +2,7 @@ package com.cloudforge.controlplane.api;
 
 import com.cloudforge.controlplane.domain.IllegalStateTransitionException;
 import com.cloudforge.controlplane.domain.ResourceNotFoundException;
+import com.cloudforge.controlplane.domain.UnauthorizedException;
 import com.cloudforge.fluxcore.dag.CyclicDagException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -23,6 +24,11 @@ public class GlobalExceptionHandler {
             Instant timestamp,
             List<String> details
     ) {
+    }
+
+    @ExceptionHandler(UnauthorizedException.class)
+    public ResponseEntity<ApiError> handleUnauthorized(UnauthorizedException ex) {
+        return build(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED", ex.getMessage(), List.of());
     }
 
     @ExceptionHandler(ResourceNotFoundException.class)
