@@ -15,14 +15,48 @@ public class DeploymentStateMachine {
         Objects.requireNonNull(event, "event must not be null");
 
         return switch (current) {
+            case DeploymentState.Pending ignored -> switch (event) {
+                case DeploymentEvent.QueueRun e -> allowed(
+                        new DeploymentState.Queued(e.occurredAt()));
+                case DeploymentEvent.CancelRequested e -> allowed(
+                        new DeploymentState.Cancelled(e.reason(), e.occurredAt()));
+                default -> rejected(current, event, "PENDING can only transition via QueueRun or CancelRequested");
+            };
+
             case DeploymentState.Queued ignored -> switch (event) {
+                case DeploymentEvent.StartRun e -> allowed(
+                        new DeploymentState.Running(e.dagRunId(), e.occurredAt()));
                 case DeploymentEvent.StartBuild e -> allowed(
                         new DeploymentState.Building(e.workerId(), e.fencingToken(), e.occurredAt()));
                 case DeploymentEvent.CancelRequested e -> allowed(
                         new DeploymentState.Cancelled(e.reason(), e.occurredAt()));
                 case DeploymentEvent.StepFailed e -> allowed(
                         new DeploymentState.Failed(e.failedNodeId(), e.reason(), e.occurredAt()));
-                default -> rejected(current, event, "QUEUED can only transition via StartBuild, CancelRequested, or StepFailed");
+                default -> rejected(current, event, "QUEUED can only transition via StartRun, StartBuild, CancelRequested, or StepFailed");
+            };
+
+            case DeploymentState.Running r -> switch (event) {
+                case DeploymentEvent.RunSucceeded e -> allowed(
+                        new DeploymentState.Succeeded(e.activeUrl(), e.occurredAt()));
+                case DeploymentEvent.RunRetrying e -> allowed(
+                        new DeploymentState.Retrying(r.dagRunId(), e.reason(), e.occurredAt()));
+                case DeploymentEvent.StepFailed e -> allowed(
+                        new DeploymentState.Failed(e.failedNodeId(), e.reason(), e.occurredAt()));
+                case DeploymentEvent.CancelRequested e -> allowed(
+                        new DeploymentState.Cancelled(e.reason(), e.occurredAt()));
+                default -> rejected(current, event, "Invalid event in RUNNING state");
+            };
+
+            case DeploymentState.Retrying ignored -> switch (event) {
+                case DeploymentEvent.StartRun e -> allowed(
+                        new DeploymentState.Running(e.dagRunId(), e.occurredAt()));
+                case DeploymentEvent.RunSucceeded e -> allowed(
+                        new DeploymentState.Succeeded(e.activeUrl(), e.occurredAt()));
+                case DeploymentEvent.StepFailed e -> allowed(
+                        new DeploymentState.Failed(e.failedNodeId(), e.reason(), e.occurredAt()));
+                case DeploymentEvent.CancelRequested e -> allowed(
+                        new DeploymentState.Cancelled(e.reason(), e.occurredAt()));
+                default -> rejected(current, event, "Invalid event in RETRYING state");
             };
 
             case DeploymentState.Building b -> switch (event) {
@@ -69,6 +103,12 @@ public class DeploymentStateMachine {
                 default -> rejected(current, event, "LIVE deployments only accept InitiateRollback");
             };
 
+            case DeploymentState.Succeeded ignored -> switch (event) {
+                case DeploymentEvent.InitiateRollback e -> allowed(
+                        new DeploymentState.RollingBack(e.targetDeploymentId(), e.reason(), e.occurredAt()));
+                default -> rejected(current, event, "SUCCEEDED deployments only accept InitiateRollback");
+            };
+
             case DeploymentState.Failed ignored -> switch (event) {
                 case DeploymentEvent.InitiateRollback e -> allowed(
                         new DeploymentState.RollingBack(e.targetDeploymentId(), e.reason(), e.occurredAt()));
@@ -96,11 +136,53 @@ public class DeploymentStateMachine {
     public DeploymentState requireTransition(DeploymentState current, DeploymentEvent event) {
         return switch (transition(current, event)) {
             case DeploymentTransitionResult.Allowed allowed -> allowed.nextState();
-            case DeploymentTransitionResult.Rejected rejected -> throw new IllegalStateException(
-                    "Rejected FSM transition from " + rejected.currentState().status()
-                            + " on " + rejected.event().getClass().getSimpleName()
-                            + ": " + rejected.reason());
+            case DeploymentTransitionResult.Rejected rejected -> throw new IllegalStateTransitionException(
+                    "Deployment",
+                    rejected.currentState().status().name(),
+                    rejected.event().getClass().getSimpleName(),
+                    rejected.reason());
         };
+    }
+
+    public void validateStatusTransition(DeploymentStatus from, DeploymentStatus to) {
+        Objects.requireNonNull(from, "from must not be null");
+        Objects.requireNonNull(to, "to must not be null");
+        boolean allowed = switch (from) {
+            case PENDING -> to == DeploymentStatus.QUEUED || to == DeploymentStatus.CANCELLED;
+            case QUEUED -> to == DeploymentStatus.RUNNING
+                    || to == DeploymentStatus.BUILDING
+                    || to == DeploymentStatus.FAILED
+                    || to == DeploymentStatus.CANCELLED;
+            case RUNNING -> to == DeploymentStatus.SUCCEEDED
+                    || to == DeploymentStatus.RETRYING
+                    || to == DeploymentStatus.FAILED
+                    || to == DeploymentStatus.CANCELLED;
+            case RETRYING -> to == DeploymentStatus.RUNNING
+                    || to == DeploymentStatus.SUCCEEDED
+                    || to == DeploymentStatus.FAILED
+                    || to == DeploymentStatus.CANCELLED;
+            case BUILDING -> to == DeploymentStatus.DEPLOYING
+                    || to == DeploymentStatus.FAILED
+                    || to == DeploymentStatus.CANCELLED;
+            case DEPLOYING -> to == DeploymentStatus.PROBING
+                    || to == DeploymentStatus.FAILED
+                    || to == DeploymentStatus.ROLLING_BACK
+                    || to == DeploymentStatus.CANCELLED;
+            case PROBING -> to == DeploymentStatus.LIVE
+                    || to == DeploymentStatus.FAILED
+                    || to == DeploymentStatus.ROLLING_BACK
+                    || to == DeploymentStatus.CANCELLED;
+            case LIVE, SUCCEEDED, FAILED -> to == DeploymentStatus.ROLLING_BACK;
+            case ROLLING_BACK -> to == DeploymentStatus.ROLLED_BACK || to == DeploymentStatus.FAILED;
+            case ROLLED_BACK, CANCELLED -> false;
+        };
+        if (!allowed) {
+            throw new IllegalStateTransitionException(
+                    "Deployment",
+                    from.name(),
+                    to.name(),
+                    "Transition " + from + " -> " + to + " is prohibited by DeploymentStateMachine");
+        }
     }
 
     private static DeploymentTransitionResult allowed(DeploymentState next) {

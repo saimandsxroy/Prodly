@@ -8,10 +8,14 @@ import java.util.UUID;
  * Closed algebraic sum type of events accepted by {@link DeploymentStateMachine}.
  */
 public sealed interface DeploymentEvent permits
+        DeploymentEvent.QueueRun,
+        DeploymentEvent.StartRun,
         DeploymentEvent.StartBuild,
         DeploymentEvent.BuildSucceeded,
         DeploymentEvent.DeploySucceeded,
         DeploymentEvent.ProbeSucceeded,
+        DeploymentEvent.RunSucceeded,
+        DeploymentEvent.RunRetrying,
         DeploymentEvent.StepFailed,
         DeploymentEvent.CancelRequested,
         DeploymentEvent.InitiateRollback,
@@ -19,6 +23,19 @@ public sealed interface DeploymentEvent permits
         DeploymentEvent.RollbackFailed {
 
     Instant occurredAt();
+
+    record QueueRun(Instant occurredAt) implements DeploymentEvent {
+        public QueueRun {
+            Objects.requireNonNull(occurredAt, "occurredAt must not be null");
+        }
+    }
+
+    record StartRun(UUID dagRunId, Instant occurredAt) implements DeploymentEvent {
+        public StartRun {
+            Objects.requireNonNull(dagRunId, "dagRunId must not be null");
+            Objects.requireNonNull(occurredAt, "occurredAt must not be null");
+        }
+    }
 
     record StartBuild(String workerId, long fencingToken, Instant occurredAt) implements DeploymentEvent {
         public StartBuild {
@@ -40,6 +57,19 @@ public sealed interface DeploymentEvent permits
 
     record ProbeSucceeded(String activeUrl, Instant occurredAt) implements DeploymentEvent {
         public ProbeSucceeded {
+            Objects.requireNonNull(occurredAt, "occurredAt must not be null");
+        }
+    }
+
+    record RunSucceeded(String activeUrl, Instant occurredAt) implements DeploymentEvent {
+        public RunSucceeded {
+            Objects.requireNonNull(occurredAt, "occurredAt must not be null");
+        }
+    }
+
+    record RunRetrying(UUID dagRunId, String reason, Instant occurredAt) implements DeploymentEvent {
+        public RunRetrying {
+            Objects.requireNonNull(dagRunId, "dagRunId must not be null");
             Objects.requireNonNull(occurredAt, "occurredAt must not be null");
         }
     }

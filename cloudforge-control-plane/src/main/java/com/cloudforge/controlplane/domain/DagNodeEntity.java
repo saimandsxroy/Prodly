@@ -10,6 +10,7 @@ import org.hibernate.type.SqlTypes;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -64,6 +65,16 @@ public class DagNodeEntity {
     @Column(name = "finished_at")
     private Instant finishedAt;
 
+    @Column(name = "estimated_duration_ms", nullable = false)
+    private long estimatedDurationMs = 1000L;
+
+    @Column(name = "last_error", columnDefinition = "text")
+    private String lastError;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "outputs", nullable = false, columnDefinition = "jsonb")
+    private Map<String, String> outputs = Map.of();
+
     protected DagNodeEntity() {
     }
 
@@ -75,6 +86,18 @@ public class DagNodeEntity {
             String status,
             List<String> dependsOn,
             int maxAttempts) {
+        this(id, dagRunId, nodeKey, stepType, status, dependsOn, maxAttempts, 1000L);
+    }
+
+    public DagNodeEntity(
+            UUID id,
+            UUID dagRunId,
+            String nodeKey,
+            String stepType,
+            String status,
+            List<String> dependsOn,
+            int maxAttempts,
+            long estimatedDurationMs) {
         this.id = id;
         this.dagRunId = dagRunId;
         this.nodeKey = nodeKey;
@@ -82,6 +105,8 @@ public class DagNodeEntity {
         this.status = status;
         this.dependsOn = dependsOn == null ? List.of() : List.copyOf(dependsOn);
         this.maxAttempts = maxAttempts;
+        this.estimatedDurationMs = estimatedDurationMs;
+        this.outputs = Map.of();
     }
 
     /**
@@ -130,6 +155,10 @@ public class DagNodeEntity {
         return status;
     }
 
+    public NodeStatus getStatusEnum() {
+        return NodeStatus.valueOf(status);
+    }
+
     public List<String> getDependsOn() {
         return dependsOn;
     }
@@ -164,5 +193,17 @@ public class DagNodeEntity {
 
     public Instant getFinishedAt() {
         return finishedAt;
+    }
+
+    public long getEstimatedDurationMs() {
+        return estimatedDurationMs;
+    }
+
+    public String getLastError() {
+        return lastError;
+    }
+
+    public Map<String, String> getOutputs() {
+        return outputs;
     }
 }
