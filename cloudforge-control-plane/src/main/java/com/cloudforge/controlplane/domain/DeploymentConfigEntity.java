@@ -56,6 +56,18 @@ public class DeploymentConfigEntity {
         this.createdAt = createdAt;
     }
 
+    public void updateSettings(String envVarsEncrypted, Integer port, String healthCheckPath) {
+        if (envVarsEncrypted != null) {
+            this.envVarsEncrypted = envVarsEncrypted;
+        }
+        if (port != null) {
+            this.port = port;
+        }
+        if (healthCheckPath != null && !healthCheckPath.isBlank()) {
+            this.healthCheckPath = healthCheckPath.trim();
+        }
+    }
+
     public UUID getId() {
         return id;
     }

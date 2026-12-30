@@ -155,6 +155,7 @@ public class DeploymentStateMachine {
                     || to == DeploymentStatus.CANCELLED;
             case RUNNING -> to == DeploymentStatus.SUCCEEDED
                     || to == DeploymentStatus.RETRYING
+                    || to == DeploymentStatus.ROLLING_BACK
                     || to == DeploymentStatus.FAILED
                     || to == DeploymentStatus.CANCELLED;
             case RETRYING -> to == DeploymentStatus.RUNNING
