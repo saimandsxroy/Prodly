@@ -89,4 +89,51 @@ class CycleDetectorTest {
         DagGraph deep = builder.build();
         assertTrue(CycleDetector.findCycle(deep).isEmpty());
     }
+
+    @Test
+    void diamondWithBackEdgeToRootReturnsExactCycle() {
+        DagGraph graph = DagGraph.builder()
+                .addNode("root", 10)
+                .addNode("left", 10)
+                .addNode("right", 10)
+                .addNode("merge", 10)
+                .addEdge("root", "left")
+                .addEdge("root", "right")
+                .addEdge("left", "merge")
+                .addEdge("right", "merge")
+                .addEdge("merge", "root")
+                .build();
+
+        CyclicDagException ex = assertThrows(CyclicDagException.class, () -> CycleDetector.validateAcyclic(graph));
+        List<String> cycle = ex.getCyclePath();
+        assertEquals(4, cycle.size());
+        assertEquals(cycle.getFirst(), cycle.getLast());
+        assertTrue(cycle.contains("root"));
+        assertTrue(cycle.contains("merge"));
+    }
+
+    @Test
+    void disconnectedGraphWithCycleInSecondComponentDetectsCycle() {
+        DagGraph graph = DagGraph.builder()
+                .addNode("ok-1", 10)
+                .addNode("ok-2", 10)
+                .addEdge("ok-1", "ok-2")
+                .addNode("c-1", 10)
+                .addNode("c-2", 10)
+                .addNode("c-3", 10)
+                .addNode("c-4", 10)
+                .addEdge("c-1", "c-2")
+                .addEdge("c-2", "c-3")
+                .addEdge("c-3", "c-4")
+                .addEdge("c-4", "c-2")
+                .build();
+
+        CyclicDagException ex = assertThrows(CyclicDagException.class, () -> CycleDetector.validateAcyclic(graph));
+        List<String> cycle = ex.getCyclePath();
+        assertEquals(4, cycle.size());
+        assertEquals("c-2", cycle.getFirst());
+        assertEquals("c-2", cycle.getLast());
+        assertFalse(cycle.contains("ok-1"));
+        assertFalse(cycle.contains("c-1"));
+    }
 }
