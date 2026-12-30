@@ -1,0 +1,63 @@
+name: CloudForge CI
+
+on:
+  push:
+    branches:
+      - main
+      - "phase-*"
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  maven-verify:
+    name: Build & Verify Java Modules (Protobuf, FluxCore, Testcontainers)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Run Maven clean verify
+        run: mvn -B clean verify
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: "**/target/surefire-reports/*"
+
+  infra-and-web:
+    name: Validate Infra Configs & Next.js Console
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose & k3d script
+        run: |
+          docker compose -f infra/docker-compose.yml config --quiet
+          bash -n infra/k3d-setup.sh
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies, lint, and build cloudforge-web
+        working-directory: cloudforge-web
+        run: |
+          npm install
+          npm run lint
+          npm run build

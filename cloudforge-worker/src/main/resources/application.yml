@@ -19,12 +19,22 @@ cloudforge:
   worker:
     id: ${WORKER_ID:${CLOUDFORGE_WORKER_ID:}}
     auto-connect: ${CLOUDFORGE_WORKER_AUTO_CONNECT:true}
+    execution-mode: ${CLOUDFORGE_EXECUTION_MODE:SIMULATED}
     control-plane-host: ${CLOUDFORGE_CONTROL_PLANE_HOST:localhost}
     control-plane-grpc-port: ${CLOUDFORGE_CONTROL_PLANE_GRPC_PORT:9090}
     max-concurrent-tasks: ${CLOUDFORGE_WORKER_MAX_CONCURRENT_TASKS:8}
     heartbeat-interval-ms: ${CLOUDFORGE_WORKER_HEARTBEAT_INTERVAL_MS:5000}
     reconnect-base-delay-ms: ${CLOUDFORGE_WORKER_RECONNECT_BASE_MS:500}
     reconnect-max-delay-ms: ${CLOUDFORGE_WORKER_RECONNECT_MAX_MS:15000}
+    real:
+      sandbox-dir: ${CLOUDFORGE_SANDBOX_DIR:./sandbox-apps}
+      build-root-dir: ${CLOUDFORGE_BUILD_ROOT_DIR:/tmp/cloudforge-builds}
+      allowed-git-prefixes: ${CLOUDFORGE_ALLOWED_GIT_PREFIXES:https://github.com/}
+      git-clone-timeout-seconds: ${CLOUDFORGE_GIT_CLONE_TIMEOUT_SECONDS:120}
+      build-timeout-seconds: ${CLOUDFORGE_BUILD_TIMEOUT_SECONDS:300}
+      health-check-timeout-seconds: ${CLOUDFORGE_HEALTH_CHECK_TIMEOUT_SECONDS:45}
+      base-domain: ${CLOUDFORGE_BASE_DOMAIN:127.0.0.1.sslip.io}
+      ingress-port: ${CLOUDFORGE_INGRESS_PORT:8088}
     simulate:
       step-latency-ms: ${SIMULATE_STEP_LATENCY_MS:300}
       fail-step: ${SIMULATE_FAIL_STEP:}
@@ -34,4 +44,4 @@ cloudforge:
   k8s:
     namespace: ${CLOUDFORGE_K8S_NAMESPACE:cloudforge-apps}
   registry:
-    url: ${CLOUDFORGE_REGISTRY_URL:localhost:5050}
+    url: ${CLOUDFORGE_REGISTRY_URL:localhost:5000}

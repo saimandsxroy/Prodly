@@ -17,15 +17,20 @@ import com.cloudforge.controlplane.repository.DagRunRepository;
 import com.cloudforge.controlplane.repository.DeploymentConfigRepository;
 import com.cloudforge.controlplane.repository.DeploymentRepository;
 import com.cloudforge.controlplane.repository.ProjectRepository;
+import com.cloudforge.controlplane.security.ConfigEncryptionService;
 import com.cloudforge.controlplane.streaming.DeploymentEventPublisher;
+import com.cloudforge.controlplane.streaming.DeploymentLogService;
 import com.cloudforge.controlplane.streaming.DeploymentStreamEvent;
 import com.cloudforge.fluxcore.dag.CriticalPathCalculator;
 import com.cloudforge.fluxcore.dag.CycleDetector;
+import com.cloudforge.fluxcore.dag.DagDependencyResolver;
 import com.cloudforge.fluxcore.dag.DagGraph;
 import com.cloudforge.fluxcore.dag.DagNode;
 import com.cloudforge.fluxcore.dag.KahnTopologicalScheduler;
+import com.cloudforge.fluxcore.security.LogSanitizer;
 import com.cloudforge.proto.orchestrator.v1.ControlPlaneMessage;
 import com.cloudforge.proto.orchestrator.v1.LogChunk;
+import com.cloudforge.proto.orchestrator.v1.LogStream;
 import com.cloudforge.proto.orchestrator.v1.StepResult;
 import com.cloudforge.proto.orchestrator.v1.StepStatus;
 import com.cloudforge.proto.orchestrator.v1.StepType;
@@ -52,7 +57,8 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Durable DAG orchestrator powered by {@code cloudforge-fluxcore} ({@link CycleDetector},
  * {@link CriticalPathCalculator}, {@link KahnTopologicalScheduler}, {@link com.cloudforge.fluxcore.hashing.ConsistentHashRing},
- * and {@link com.cloudforge.fluxcore.scheduler.RetryDelayHeap}) with PostgreSQL fencing tokens and atomic Redis leases.
+ * and {@link com.cloudforge.fluxcore.scheduler.RetryDelayHeap}) with PostgreSQL fencing tokens,
+ * atomic Redis leases, sanitized log persistence, and automatic/manual rollback.
  */
 @Service
 public class DagOrchestratorService {
@@ -69,6 +75,23 @@ public class DagOrchestratorService {
     ) {
     }
 
+    public record ManualRollbackResult(
+            UUID deploymentId,
+            UUID dagRunId,
+            UUID rollbackTargetDeploymentId,
+            String status,
+            String targetImageTag,
+            UUID rollbackNodeId
+    ) {
+    }
+
+    private record ConfigSnapshot(
+            Map<String, String> envVars,
+            int port,
+            String healthCheckPath
+    ) {
+    }
+
     private final ProjectRepository projectRepository;
     private final DeploymentRepository deploymentRepository;
     private final DagRunRepository dagRunRepository;
@@ -78,12 +101,18 @@ public class DagOrchestratorService {
     private final WorkerRegistry workerRegistry;
     private final RedisLeaseManager leaseManager;
     private final DeploymentEventPublisher eventPublisher;
+    private final DeploymentLogService deploymentLogService;
+    private final ConfigEncryptionService encryptionService;
     private final TransactionTemplate transactionTemplate;
 
     private final int maxAttempts;
     private final long baseRetryDelayMs;
     private final long maxRetryDelayMs;
     private final long defaultStepTimeoutMs;
+    private final String registryHost;
+    private final String k8sNamespace;
+    private final String baseDomain;
+    private final int ingressPort;
 
     private final ConcurrentHashMap<UUID, Object> dagRunLocks = new ConcurrentHashMap<>();
 
@@ -97,11 +126,17 @@ public class DagOrchestratorService {
             WorkerRegistry workerRegistry,
             RedisLeaseManager leaseManager,
             DeploymentEventPublisher eventPublisher,
+            DeploymentLogService deploymentLogService,
+            ConfigEncryptionService encryptionService,
             TransactionTemplate transactionTemplate,
             @Value("${cloudforge.orchestrator.max-attempts:3}") int maxAttempts,
             @Value("${cloudforge.orchestrator.base-retry-delay-ms:400}") long baseRetryDelayMs,
             @Value("${cloudforge.orchestrator.max-retry-delay-ms:5000}") long maxRetryDelayMs,
-            @Value("${cloudforge.orchestrator.default-step-timeout-ms:120000}") long defaultStepTimeoutMs) {
+            @Value("${cloudforge.orchestrator.default-step-timeout-ms:300000}") long defaultStepTimeoutMs,
+            @Value("${cloudforge.orchestrator.registry-host:localhost:5000}") String registryHost,
+            @Value("${cloudforge.orchestrator.k8s-namespace:cloudforge-apps}") String k8sNamespace,
+            @Value("${cloudforge.orchestrator.base-domain:127.0.0.1.sslip.io}") String baseDomain,
+            @Value("${cloudforge.orchestrator.ingress-port:8088}") int ingressPort) {
         this.projectRepository = projectRepository;
         this.deploymentRepository = deploymentRepository;
         this.dagRunRepository = dagRunRepository;
@@ -111,16 +146,23 @@ public class DagOrchestratorService {
         this.workerRegistry = workerRegistry;
         this.leaseManager = leaseManager;
         this.eventPublisher = eventPublisher;
+        this.deploymentLogService = deploymentLogService;
+        this.encryptionService = encryptionService;
         this.transactionTemplate = transactionTemplate;
         this.maxAttempts = maxAttempts;
         this.baseRetryDelayMs = baseRetryDelayMs;
         this.maxRetryDelayMs = maxRetryDelayMs;
         this.defaultStepTimeoutMs = defaultStepTimeoutMs;
+        this.registryHost = registryHost;
+        this.k8sNamespace = k8sNamespace;
+        this.baseDomain = baseDomain;
+        this.ingressPort = ingressPort;
     }
 
     /**
      * Validates the DAG with {@link CycleDetector}, computes critical path with {@link CriticalPathCalculator},
-     * persists deployment/dag_run/dag_nodes inside a single ACID transaction, and dispatches wave-0 nodes.
+     * snapshots deployment config and previous healthy rollback target inside a single ACID transaction,
+     * and dispatches wave-0 nodes.
      */
     public TriggerDeploymentResult triggerDeployment(
             UUID projectId,
@@ -155,6 +197,8 @@ public class DagOrchestratorService {
 
             UUID deploymentId = UUID.randomUUID();
             UUID dagRunId = UUID.randomUUID();
+            String shortDeploymentId = deploymentId.toString().substring(0, 8);
+            String imageTag = registryHost + "/" + project.getName() + ":" + commitSha + "-" + shortDeploymentId;
 
             DeploymentState deploymentState = new DeploymentState.Pending(now);
             deploymentState = deploymentStateMachine.requireTransition(deploymentState, new DeploymentEvent.QueueRun(now));
@@ -168,7 +212,28 @@ public class DagOrchestratorService {
                     branch,
                     deploymentState.status(),
                     now);
+            deployment.setImageTag(imageTag);
+
+            deploymentRepository.findFirstByProjectIdAndStatusInOrderByCreatedAtDesc(
+                    project.getId(),
+                    List.of(DeploymentStatus.SUCCEEDED.name(), DeploymentStatus.LIVE.name()))
+                    .ifPresent(prevHealthy -> {
+                        deployment.setRollbackTargetDeploymentId(prevHealthy.getId());
+                        deployment.setPreviousImageTag(prevHealthy.getImageTag());
+                    });
+
             deploymentRepository.save(deployment);
+
+            // Snapshot current project config onto this deployment so future rollbacks restore exact env vars
+            configRepository.findFirstByProjectIdAndDeploymentIdIsNullOrderByCreatedAtDesc(project.getId())
+                    .ifPresent(projectCfg -> configRepository.save(new DeploymentConfigEntity(
+                            UUID.randomUUID(),
+                            project.getId(),
+                            deploymentId,
+                            encryptionService.encrypt(encryptionService.decrypt(projectCfg.getEnvVarsEncrypted())),
+                            projectCfg.getPort(),
+                            projectCfg.getHealthCheckPath(),
+                            now)));
 
             DagRunEntity dagRun = new DagRunEntity(
                     dagRunId,
@@ -232,6 +297,117 @@ public class DagOrchestratorService {
                 Thread.startVirtualThread(() -> dispatchNode(initialNodeId));
             }
             return persisted;
+        } finally {
+            MDC.remove("deploymentId");
+        }
+    }
+
+    /**
+     * Triggers an on-demand rollback to a previous healthy deployment.
+     */
+    public ManualRollbackResult triggerManualRollback(UUID deploymentId, UUID requestedTargetId) {
+        Objects.requireNonNull(deploymentId, "deploymentId must not be null");
+
+        ManualRollbackResult result = transactionTemplate.execute(tx -> {
+            DeploymentEntity source = deploymentRepository.findById(deploymentId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Deployment not found: " + deploymentId));
+
+            UUID targetId = requestedTargetId;
+            if (targetId == null) {
+                if (source.getRollbackTargetDeploymentId() != null) {
+                    targetId = source.getRollbackTargetDeploymentId();
+                } else if (source.getStatusEnum() == DeploymentStatus.SUCCEEDED
+                        || source.getStatusEnum() == DeploymentStatus.LIVE) {
+                    targetId = source.getId();
+                } else {
+                    throw new IllegalArgumentException("No healthy rollback target available for deployment " + deploymentId);
+                }
+            }
+
+            DeploymentEntity target = deploymentRepository.findById(targetId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Target rollback deployment not found: " + deploymentId));
+
+            if (!target.getProjectId().equals(source.getProjectId())) {
+                throw new IllegalArgumentException("Target rollback deployment belongs to a different project");
+            }
+            if (target.getImageTag() == null || target.getImageTag().isBlank()) {
+                throw new IllegalArgumentException("Target rollback deployment has no image_tag recorded: " + target.getId());
+            }
+
+            Instant now = Instant.now();
+            UUID rollbackDeploymentId = UUID.randomUUID();
+            UUID rollbackRunId = UUID.randomUUID();
+            UUID rollbackNodeId = UUID.randomUUID();
+
+            DeploymentEntity rollbackDeployment = new DeploymentEntity(
+                    rollbackDeploymentId,
+                    source.getProjectId(),
+                    target.getCommitSha(),
+                    target.getBranch(),
+                    DeploymentStatus.ROLLING_BACK,
+                    now);
+            rollbackDeployment.setRollbackTargetDeploymentId(target.getId());
+            rollbackDeployment.setPreviousImageTag(target.getImageTag());
+            rollbackDeployment.setImageTag(target.getImageTag());
+            deploymentRepository.save(rollbackDeployment);
+
+            configRepository.findFirstByDeploymentIdOrderByCreatedAtDesc(target.getId())
+                    .or(() -> configRepository.findFirstByProjectIdAndDeploymentIdIsNullOrderByCreatedAtDesc(source.getProjectId()))
+                    .ifPresent(targetCfg -> configRepository.save(new DeploymentConfigEntity(
+                            UUID.randomUUID(),
+                            source.getProjectId(),
+                            rollbackDeploymentId,
+                            encryptionService.encrypt(encryptionService.decrypt(targetCfg.getEnvVarsEncrypted())),
+                            targetCfg.getPort(),
+                            targetCfg.getHealthCheckPath(),
+                            now)));
+
+            dagRunRepository.save(new DagRunEntity(
+                    rollbackRunId,
+                    rollbackDeploymentId,
+                    "RUNNING",
+                    2_000L,
+                    now));
+
+            dagNodeRepository.save(new DagNodeEntity(
+                    rollbackNodeId,
+                    rollbackRunId,
+                    "ROLLBACK",
+                    "ROLLBACK",
+                    NodeStatus.QUEUED.name(),
+                    List.of(),
+                    2,
+                    2_000L));
+
+            return new ManualRollbackResult(
+                    rollbackDeploymentId,
+                    rollbackRunId,
+                    target.getId(),
+                    DeploymentStatus.ROLLING_BACK.name(),
+                    target.getImageTag(),
+                    rollbackNodeId);
+        });
+
+        Objects.requireNonNull(result, "rollback result must not be null");
+        String traceId = ensureTraceId();
+        MDC.put("deploymentId", result.deploymentId().toString());
+        try {
+            eventPublisher.publish(DeploymentStreamEvent.of(
+                    "DEPLOYMENT_ROLLING_BACK",
+                    result.deploymentId(),
+                    result.dagRunId(),
+                    result.rollbackNodeId(),
+                    "ROLLBACK",
+                    DeploymentStatus.ROLLING_BACK.name(),
+                    null,
+                    null,
+                    null,
+                    "Manual rollback initiated to deployment " + result.rollbackTargetDeploymentId()
+                            + " (" + result.targetImageTag() + ")",
+                    traceId));
+
+            Thread.startVirtualThread(() -> dispatchNode(result.rollbackNodeId()));
+            return result;
         } finally {
             MDC.remove("deploymentId");
         }
@@ -303,15 +479,47 @@ public class DagOrchestratorService {
                 return;
             }
 
-            Map<String, String> envConfig = loadEnvConfig(project.getId(), deployment.getId());
+            boolean isRollbackNode = "ROLLBACK".equalsIgnoreCase(node.getNodeKey())
+                    || "ROLLBACK".equalsIgnoreCase(node.getStepType());
+
+            UUID configSourceDeploymentId = (isRollbackNode && deployment.getRollbackTargetDeploymentId() != null)
+                    ? deployment.getRollbackTargetDeploymentId()
+                    : deployment.getId();
+
+            ConfigSnapshot cfg = loadConfigSnapshot(project.getId(), configSourceDeploymentId);
+            Map<String, String> envConfig = new LinkedHashMap<>(cfg.envVars());
+            envConfig.putIfAbsent("PORT", String.valueOf(cfg.port()));
+            envConfig.putIfAbsent("APP_PORT", String.valueOf(cfg.port()));
+            envConfig.putIfAbsent("HEALTH_CHECK_PATH", cfg.healthCheckPath());
+            envConfig.put("COMMIT_SHA", deployment.getCommitSha());
+            envConfig.put("DEPLOYMENT_ID", deployment.getId().toString());
+
             int attempt = node.getAttempt() + 1;
-            String imageTag = "localhost:5050/cloudforge/" + project.getName() + ":" + deployment.getCommitSha();
+            String imageTag = isRollbackNode
+                    ? nonBlankOr(deployment.getPreviousImageTag(), deployment.getImageTag())
+                    : nonBlankOr(deployment.getImageTag(),
+                            registryHost + "/" + project.getName() + ":" + deployment.getCommitSha()
+                                    + "-" + deployment.getId().toString().substring(0, 8));
+
+            String host = project.getName() + "." + baseDomain;
+            String expectedUrl = "http://" + host + (ingressPort == 80 ? "" : ":" + ingressPort);
 
             Map<String, String> stepParams = new LinkedHashMap<>();
             stepParams.put("projectName", project.getName());
             stepParams.put("branch", deployment.getBranch());
             stepParams.put("nodeKey", node.getNodeKey());
-            stepParams.put("targetUrl", "http://" + project.getName() + ".cloudforge.local:8080");
+            stepParams.put("namespace", k8sNamespace);
+            stepParams.put("port", String.valueOf(cfg.port()));
+            stepParams.put("healthCheckPath", cfg.healthCheckPath());
+            stepParams.put("baseDomain", baseDomain);
+            stepParams.put("ingressPort", String.valueOf(ingressPort));
+            stepParams.put("targetUrl", expectedUrl);
+            if (isRollbackNode && deployment.getRollbackTargetDeploymentId() != null) {
+                stepParams.put("targetDeploymentId", deployment.getRollbackTargetDeploymentId().toString());
+            }
+            if (isRollbackNode && deployment.getPreviousImageTag() != null) {
+                stepParams.put("previousImageTag", deployment.getPreviousImageTag());
+            }
 
             TaskAssignment assignment = TaskAssignment.newBuilder()
                     .setFencingToken(newFencingToken)
@@ -390,9 +598,17 @@ public class DagOrchestratorService {
             return;
         }
 
-        String nodeKey = dagNodeRepository.findById(nodeId)
-                .map(DagNodeEntity::getNodeKey)
-                .orElse(null);
+        DagNodeEntity node = dagNodeRepository.findById(nodeId).orElse(null);
+        String nodeKey = node != null ? node.getNodeKey() : null;
+        String stepTypeLabel = nodeKey != null ? nodeKey : (node != null ? node.getStepType() : "UNKNOWN");
+
+        String sanitizedLine = LogSanitizer.sanitize(chunk.getLine());
+        String level = resolveLogLevel(chunk.getStream(), sanitizedLine);
+        Instant timestamp = chunk.getTimestampEpochMillis() > 0
+                ? Instant.ofEpochMilli(chunk.getTimestampEpochMillis())
+                : Instant.now();
+
+        deploymentLogService.appendAsync(deploymentId, nodeId, stepTypeLabel, level, sanitizedLine, timestamp);
 
         String traceId = MDC.get("traceId");
         eventPublisher.publish(DeploymentStreamEvent.logChunk(
@@ -403,15 +619,14 @@ public class DagOrchestratorService {
                 workerId,
                 chunk.getFencingToken(),
                 chunk.getStream().name(),
-                chunk.getLine(),
+                sanitizedLine,
                 traceId,
-                chunk.getTimestampEpochMillis() > 0
-                        ? Instant.ofEpochMilli(chunk.getTimestampEpochMillis())
-                        : Instant.now()));
+                timestamp));
     }
 
     /**
-     * Handles {@link StepResult} from a worker with strict PostgreSQL fencing-token guarding.
+     * Handles {@link StepResult} from a worker with strict PostgreSQL fencing-token guarding
+     * and automatic rollback support.
      */
     public void handleStepResult(String workerId, StepResult result) {
         UUID nodeId = UUID.fromString(result.getNodeId());
@@ -447,6 +662,21 @@ public class DagOrchestratorService {
                 String nodeKey = completedNode != null ? completedNode.getNodeKey() : "";
                 int attempt = completedNode != null ? completedNode.getAttempt() : result.getAttempt();
 
+                String activeUrlOut = firstNonBlank(
+                        result.getOutputsMap().get("active_url"),
+                        result.getOutputsMap().get("activeUrl"));
+                String imageTagOut = firstNonBlank(
+                        result.getOutputsMap().get("image_tag"),
+                        result.getOutputsMap().get("imageTag"));
+
+                boolean isRollbackNode = "ROLLBACK".equalsIgnoreCase(nodeKey)
+                        || (completedNode != null && "ROLLBACK".equalsIgnoreCase(completedNode.getStepType()));
+
+                if (!isRollbackNode && (activeUrlOut != null || imageTagOut != null)) {
+                    transactionTemplate.executeWithoutResult(tx ->
+                            deploymentRepository.updateReleaseMetadata(deploymentId, activeUrlOut, imageTagOut));
+                }
+
                 eventPublisher.publish(DeploymentStreamEvent.of(
                         "NODE_SUCCEEDED",
                         deploymentId,
@@ -462,7 +692,11 @@ public class DagOrchestratorService {
                                 : result.getSummary(),
                         traceId));
 
-                advanceDagAfterNodeSuccess(dagRunId, deploymentId, result.getOutputsMap(), traceId);
+                if (isRollbackNode) {
+                    handleRollbackNodeSucceeded(deploymentId, dagRunId, nodeId, workerId, incomingToken, attempt, activeUrlOut, traceId);
+                } else {
+                    advanceDagAfterNodeSuccess(dagRunId, deploymentId, activeUrlOut, imageTagOut, traceId);
+                }
             } else {
                 handleFailedOrCancelledStepResult(workerId, result, nodeId, dagRunId, deploymentId, incomingToken, traceId);
             }
@@ -470,6 +704,65 @@ public class DagOrchestratorService {
             MDC.remove("deploymentId");
             MDC.remove("workerId");
         }
+    }
+
+    private void handleRollbackNodeSucceeded(
+            UUID deploymentId,
+            UUID dagRunId,
+            UUID rollbackNodeId,
+            String workerId,
+            long fencingToken,
+            int attempt,
+            String outputUrl,
+            String traceId) {
+        Instant finishedAt = Instant.now();
+        DeploymentEntity current = deploymentRepository.findById(deploymentId).orElse(null);
+        String restoredUrl = outputUrl;
+        String restoredImageTag = current != null ? current.getPreviousImageTag() : null;
+
+        if (current != null && current.getRollbackTargetDeploymentId() != null) {
+            DeploymentEntity target = deploymentRepository.findById(current.getRollbackTargetDeploymentId()).orElse(null);
+            if (target != null) {
+                if (target.getActiveUrl() != null && !target.getActiveUrl().isBlank()) {
+                    restoredUrl = target.getActiveUrl();
+                }
+                if (restoredImageTag == null || restoredImageTag.isBlank()) {
+                    restoredImageTag = target.getImageTag();
+                }
+            }
+        }
+
+        String finalRestoredUrl = restoredUrl;
+        String finalRestoredImageTag = restoredImageTag;
+        transactionTemplate.executeWithoutResult(tx -> {
+            dagRunRepository.transitionStatusIfIn(
+                    dagRunId,
+                    List.of("PENDING", "RUNNING"),
+                    "FAILED",
+                    finishedAt);
+            deploymentRepository.transitionStatusIfIn(
+                    deploymentId,
+                    List.of("ROLLING_BACK", "RUNNING", "FAILED"),
+                    DeploymentStatus.ROLLED_BACK.name(),
+                    finalRestoredUrl,
+                    finalRestoredImageTag,
+                    finishedAt);
+        });
+
+        dagRunLocks.remove(dagRunId);
+
+        eventPublisher.publish(DeploymentStreamEvent.of(
+                "DEPLOYMENT_ROLLED_BACK",
+                deploymentId,
+                dagRunId,
+                rollbackNodeId,
+                "ROLLBACK",
+                DeploymentStatus.ROLLED_BACK.name(),
+                workerId,
+                fencingToken,
+                attempt,
+                "Deployment rolled back cleanly to " + finalRestoredImageTag,
+                traceId));
     }
 
     private void handleFailedOrCancelledStepResult(
@@ -487,9 +780,9 @@ public class DagOrchestratorService {
             return;
         }
 
-        String errorReason = !result.getErrorMessage().isBlank()
+        String errorReason = LogSanitizer.sanitize(!result.getErrorMessage().isBlank()
                 ? result.getErrorMessage()
-                : "Step ended with status " + result.getStatus();
+                : "Step ended with status " + result.getStatus());
 
         boolean retriable = result.getStatus() == StepStatus.STEP_STATUS_FAILED
                 && node.getAttempt() < node.getMaxAttempts();
@@ -563,6 +856,16 @@ public class DagOrchestratorService {
                 errorReason,
                 traceId));
 
+        DeploymentEntity deployment = deploymentRepository.findById(deploymentId).orElse(null);
+        if (result.getStatus() == StepStatus.STEP_STATUS_FAILED && isAutoRollbackEligible(node, deployment)) {
+            UUID rollbackNodeId = initiateAutomaticRollback(
+                    deployment, dagRunId, node, finishedAt, errorReason, traceId);
+            if (rollbackNodeId != null) {
+                Thread.startVirtualThread(() -> dispatchNode(rollbackNodeId));
+                return;
+            }
+        }
+
         transactionTemplate.executeWithoutResult(tx -> {
             dagNodeRepository.cancelRemainingNodes(dagRunId, finishedAt, "Aborted due to failure of " + node.getNodeKey());
             dagRunRepository.transitionStatusIfIn(
@@ -572,7 +875,7 @@ public class DagOrchestratorService {
                     finishedAt);
             deploymentRepository.transitionStatusIfIn(
                     deploymentId,
-                    List.of("PENDING", "QUEUED", "RUNNING", "RETRYING"),
+                    List.of("PENDING", "QUEUED", "RUNNING", "RETRYING", "ROLLING_BACK"),
                     DeploymentStatus.FAILED.name(),
                     null,
                     finishedAt);
@@ -594,10 +897,83 @@ public class DagOrchestratorService {
                 traceId));
     }
 
+    private UUID initiateAutomaticRollback(
+            DeploymentEntity deployment,
+            UUID dagRunId,
+            DagNodeEntity failedNode,
+            Instant now,
+            String errorReason,
+            String traceId) {
+        UUID rollbackNodeId = transactionTemplate.execute(tx -> {
+            int transitioned = deploymentRepository.transitionStatusIfIn(
+                    deployment.getId(),
+                    List.of("PENDING", "QUEUED", "RUNNING", "RETRYING"),
+                    DeploymentStatus.ROLLING_BACK.name(),
+                    null,
+                    null);
+            if (transitioned == 0) {
+                return null;
+            }
+
+            dagNodeRepository.cancelRemainingNodes(
+                    dagRunId,
+                    now,
+                    "Skipped due to automatic rollback after failure of " + failedNode.getNodeKey());
+
+            UUID newNodeId = UUID.randomUUID();
+            dagNodeRepository.save(new DagNodeEntity(
+                    newNodeId,
+                    dagRunId,
+                    "ROLLBACK",
+                    "ROLLBACK",
+                    NodeStatus.QUEUED.name(),
+                    List.of(failedNode.getNodeKey()),
+                    2,
+                    2_000L));
+            return newNodeId;
+        });
+
+        if (rollbackNodeId != null) {
+            eventPublisher.publish(DeploymentStreamEvent.of(
+                    "DEPLOYMENT_ROLLING_BACK",
+                    deployment.getId(),
+                    dagRunId,
+                    rollbackNodeId,
+                    "ROLLBACK",
+                    DeploymentStatus.ROLLING_BACK.name(),
+                    null,
+                    null,
+                    null,
+                    "Automatic rollback triggered after " + failedNode.getNodeKey()
+                            + " failed (" + errorReason + "); restoring " + deployment.getPreviousImageTag(),
+                    traceId));
+        }
+        return rollbackNodeId;
+    }
+
+    private static boolean isAutoRollbackEligible(DagNodeEntity failedNode, DeploymentEntity deployment) {
+        if (deployment == null) {
+            return false;
+        }
+        if ("ROLLBACK".equalsIgnoreCase(failedNode.getNodeKey())
+                || "ROLLBACK".equalsIgnoreCase(failedNode.getStepType())) {
+            return false;
+        }
+        boolean deployOrProbe = "DEPLOY_K8S".equalsIgnoreCase(failedNode.getNodeKey())
+                || "HEALTH_CHECK".equalsIgnoreCase(failedNode.getNodeKey())
+                || "DEPLOY".equalsIgnoreCase(failedNode.getStepType())
+                || "PROBE".equalsIgnoreCase(failedNode.getStepType());
+        return deployOrProbe
+                && deployment.getRollbackTargetDeploymentId() != null
+                && deployment.getPreviousImageTag() != null
+                && !deployment.getPreviousImageTag().isBlank();
+    }
+
     private void advanceDagAfterNodeSuccess(
             UUID dagRunId,
             UUID deploymentId,
-            Map<String, String> lastOutputs,
+            String activeUrlOut,
+            String imageTagOut,
             String traceId) {
         Object lock = dagRunLocks.computeIfAbsent(dagRunId, ignored -> new Object());
         List<UUID> nodesToDispatch = new ArrayList<>();
@@ -611,8 +987,12 @@ public class DagOrchestratorService {
 
             Map<String, DagNodeEntity> entityByKey = new LinkedHashMap<>(allNodes.size() * 2);
             List<DagNode> fluxNodes = new ArrayList<>(allNodes.size());
+            Set<String> succeededKeys = new java.util.HashSet<>();
             for (DagNodeEntity entity : allNodes) {
                 entityByKey.put(entity.getNodeKey(), entity);
+                if (entity.getStatusEnum() == NodeStatus.SUCCEEDED) {
+                    succeededKeys.add(entity.getNodeKey());
+                }
                 fluxNodes.add(new DagNode(
                         entity.getNodeKey(),
                         entity.getStepType(),
@@ -620,21 +1000,13 @@ public class DagOrchestratorService {
                         Set.copyOf(entity.getDependsOn())));
             }
 
-            DagGraph graph = DagGraph.fromNodes(fluxNodes);
-            KahnTopologicalScheduler scheduler = new KahnTopologicalScheduler(graph);
-            for (List<String> wave : scheduler.computeExecutionWaves()) {
-                for (String key : wave) {
-                    DagNodeEntity entity = entityByKey.get(key);
-                    if (entity != null && entity.getStatusEnum() == NodeStatus.SUCCEEDED && scheduler.isReady(key)) {
-                        scheduler.markCompleted(key);
-                    }
-                }
-            }
+            DagDependencyResolver.ResolutionResult resolution =
+                    DagDependencyResolver.resolve(fluxNodes, succeededKeys);
 
-            if (scheduler.isAllCompleted()) {
+            if (resolution.allCompleted()) {
                 runCompleted = true;
             } else {
-                for (String readyKey : scheduler.getReadyNodes()) {
+                for (String readyKey : resolution.readyNodeIds()) {
                     DagNodeEntity child = entityByKey.get(readyKey);
                     if (child != null && child.getStatusEnum() == NodeStatus.PENDING) {
                         int transitioned = dagNodeRepository.transitionPendingToQueued(child.getId());
@@ -648,7 +1020,6 @@ public class DagOrchestratorService {
 
         if (runCompleted) {
             Instant finishedAt = Instant.now();
-            String activeUrl = lastOutputs != null ? lastOutputs.get("activeUrl") : null;
             int updatedDeployments = transactionTemplate.execute(tx -> {
                 dagRunRepository.transitionStatusIfIn(
                         dagRunId,
@@ -659,7 +1030,8 @@ public class DagOrchestratorService {
                         deploymentId,
                         List.of("PENDING", "QUEUED", "RUNNING", "RETRYING"),
                         DeploymentStatus.SUCCEEDED.name(),
-                        activeUrl,
+                        activeUrlOut,
+                        imageTagOut,
                         finishedAt);
             });
             dagRunLocks.remove(dagRunId);
@@ -704,28 +1076,32 @@ public class DagOrchestratorService {
         });
     }
 
-    private Map<String, String> loadEnvConfig(UUID projectId, UUID deploymentId) {
-        Optional<DeploymentConfigEntity> config = configRepository.findFirstByDeploymentIdOrderByCreatedAtDesc(deploymentId);
+    private ConfigSnapshot loadConfigSnapshot(UUID projectId, UUID deploymentId) {
+        Optional<DeploymentConfigEntity> config = deploymentId == null
+                ? Optional.empty()
+                : configRepository.findFirstByDeploymentIdOrderByCreatedAtDesc(deploymentId);
         if (config.isEmpty()) {
             config = configRepository.findFirstByProjectIdAndDeploymentIdIsNullOrderByCreatedAtDesc(projectId);
         }
         if (config.isEmpty()) {
-            return Map.of();
+            return new ConfigSnapshot(Map.of(), 8080, "/health");
         }
         DeploymentConfigEntity cfg = config.get();
-        Map<String, String> env = new LinkedHashMap<>();
-        env.put("APP_PORT", String.valueOf(cfg.getPort()));
-        env.put("HEALTH_CHECK_PATH", cfg.getHealthCheckPath());
-        String raw = cfg.getEnvVarsEncrypted();
-        if (raw != null && !raw.isBlank()) {
-            for (String pair : raw.split(",")) {
-                int eq = pair.indexOf('=');
-                if (eq > 0) {
-                    env.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
-                }
-            }
+        Map<String, String> envVars = encryptionService.decryptToEnvMap(cfg.getEnvVarsEncrypted());
+        return new ConfigSnapshot(envVars, cfg.getPort(), cfg.getHealthCheckPath());
+    }
+
+    private static String resolveLogLevel(LogStream stream, String line) {
+        if (stream == LogStream.LOG_STREAM_STDERR) {
+            return (line.contains("Exception") || line.contains("ERROR")) ? "ERROR" : "WARN";
         }
-        return env;
+        if (line.contains("ERROR")) {
+            return "ERROR";
+        }
+        if (line.contains("WARN")) {
+            return "WARN";
+        }
+        return "INFO";
     }
 
     private static StepType toProtoStepType(String stepType) {
@@ -747,6 +1123,17 @@ public class DagOrchestratorService {
         } catch (IllegalArgumentException ex) {
             return null;
         }
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        if (a != null && !a.isBlank()) {
+            return a;
+        }
+        return (b != null && !b.isBlank()) ? b : null;
+    }
+
+    private static String nonBlankOr(String a, String fallback) {
+        return (a != null && !a.isBlank()) ? a : fallback;
     }
 
     private static String ensureTraceId() {

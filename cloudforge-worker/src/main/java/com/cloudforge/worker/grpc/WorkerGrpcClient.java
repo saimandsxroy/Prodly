@@ -1,5 +1,6 @@
 package com.cloudforge.worker.grpc;
 
+import com.cloudforge.fluxcore.security.LogSanitizer;
 import com.cloudforge.proto.orchestrator.v1.CancelTask;
 import com.cloudforge.proto.orchestrator.v1.ControlPlaneMessage;
 import com.cloudforge.proto.orchestrator.v1.Heartbeat;
@@ -267,15 +268,18 @@ public class WorkerGrpcClient implements SmartLifecycle {
             AtomicLong logSeq = new AtomicLong(0L);
             try {
                 StepExecutor step = StepExecutor.fromAssignment(assignment);
+                List<String> sensitiveValues = LogSanitizer.extractSensitiveValues(assignment.getEnvConfigMap());
                 StepExecutionBackend.ExecutionRequest req = new StepExecutionBackend.ExecutionRequest(
                         step,
                         assignment.getDagRunId(),
                         assignment.getNodeKey(),
                         assignment.getAttempt(),
-                        assignment.getStepParamsMap());
+                        assignment.getStepParamsMap(),
+                        assignment.getEnvConfigMap());
 
                 StepExecutionBackend.ExecutionOutcome outcome = executionBackend.execute(req, (stream, line) -> {
                     long seq = logSeq.incrementAndGet();
+                    String sanitizedLine = LogSanitizer.sanitize(line, sensitiveValues);
                     sendWorkerMessage(WorkerMessage.newBuilder()
                             .setWorkerId(workerId)
                             .setTraceId(traceId)
@@ -287,7 +291,7 @@ public class WorkerGrpcClient implements SmartLifecycle {
                                     .setFencingToken(fencingToken)
                                     .setSequence(seq)
                                     .setStream(stream)
-                                    .setLine(line)
+                                    .setLine(sanitizedLine)
                                     .setTimestampEpochMillis(System.currentTimeMillis())
                                     .build())
                             .build());

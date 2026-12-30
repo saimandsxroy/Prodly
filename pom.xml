@@ -25,7 +25,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
-        <spring-boot.version>3.4.5</spring-boot.version>
+        <spring-boot.version>3.4.13</spring-boot.version>
         <grpc.version>1.70.0</grpc.version>
         <protobuf.version>3.25.5</protobuf.version>
         <protobuf-maven-plugin.version>2.13.0</protobuf-maven-plugin.version>

@@ -36,6 +36,12 @@ public class DeploymentEntity {
     @Column(name = "rollback_target_deployment_id")
     private UUID rollbackTargetDeploymentId;
 
+    @Column(name = "image_tag", length = 512)
+    private String imageTag;
+
+    @Column(name = "previous_image_tag", length = 512)
+    private String previousImageTag;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -98,6 +104,26 @@ public class DeploymentEntity {
 
     public UUID getRollbackTargetDeploymentId() {
         return rollbackTargetDeploymentId;
+    }
+
+    public void setRollbackTargetDeploymentId(UUID rollbackTargetDeploymentId) {
+        this.rollbackTargetDeploymentId = rollbackTargetDeploymentId;
+    }
+
+    public String getImageTag() {
+        return imageTag;
+    }
+
+    public void setImageTag(String imageTag) {
+        this.imageTag = imageTag;
+    }
+
+    public String getPreviousImageTag() {
+        return previousImageTag;
+    }
+
+    public void setPreviousImageTag(String previousImageTag) {
+        this.previousImageTag = previousImageTag;
     }
 
     public Instant getCreatedAt() {

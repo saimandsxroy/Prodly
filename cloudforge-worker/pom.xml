@@ -21,6 +21,10 @@
             <groupId>com.cloudforge</groupId>
             <artifactId>cloudforge-proto</artifactId>
         </dependency>
+        <dependency>
+            <groupId>com.cloudforge</groupId>
+            <artifactId>cloudforge-fluxcore</artifactId>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -56,6 +60,11 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.fabric8</groupId>
+            <artifactId>kubernetes-server-mock</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

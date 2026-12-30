@@ -63,7 +63,24 @@ cloudforge:
     max-attempts: ${CLOUDFORGE_MAX_ATTEMPTS:3}
     base-retry-delay-ms: ${CLOUDFORGE_BASE_RETRY_DELAY_MS:400}
     max-retry-delay-ms: ${CLOUDFORGE_MAX_RETRY_DELAY_MS:5000}
-    default-step-timeout-ms: ${CLOUDFORGE_DEFAULT_STEP_TIMEOUT_MS:120000}
+    default-step-timeout-ms: ${CLOUDFORGE_DEFAULT_STEP_TIMEOUT_MS:300000}
+    registry-host: ${CLOUDFORGE_REGISTRY_HOST:localhost:5000}
+    k8s-namespace: ${CLOUDFORGE_K8S_NAMESPACE:cloudforge-apps}
+    base-domain: ${CLOUDFORGE_BASE_DOMAIN:127.0.0.1.sslip.io}
+    ingress-port: ${CLOUDFORGE_INGRESS_PORT:8088}
+  security:
+    encryption-key: ${CLOUDFORGE_ENCRYPTION_KEY:}
+  auth:
+    enforce: ${CLOUDFORGE_AUTH_ENFORCE:false}
+    jwt-secret: ${CLOUDFORGE_JWT_SECRET:}
+    session-ttl-seconds: ${CLOUDFORGE_SESSION_TTL_SECONDS:86400}
+    github:
+      client-id: ${GITHUB_OAUTH_CLIENT_ID:cloudforge-dev-client}
+      client-secret: ${GITHUB_OAUTH_CLIENT_SECRET:}
+      authorize-url: ${GITHUB_OAUTH_AUTHORIZE_URL:https://github.com/login/oauth/authorize}
+      token-url: ${GITHUB_OAUTH_TOKEN_URL:https://github.com/login/oauth/access_token}
+      user-api-url: ${GITHUB_OAUTH_USER_API_URL:https://api.github.com/user}
+      callback-url: ${GITHUB_OAUTH_CALLBACK_URL:http://localhost:8080/api/v1/auth/github/callback}
   cors:
     allowed-origins: ${CLOUDFORGE_CORS_ALLOWED_ORIGINS:http://localhost:3000}
   resilience:
