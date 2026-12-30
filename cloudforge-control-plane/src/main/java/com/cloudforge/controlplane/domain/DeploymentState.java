@@ -8,11 +8,15 @@ import java.util.UUID;
  * Closed algebraic sum type representing every valid state in the CloudForge deployment FSM.
  */
 public sealed interface DeploymentState permits
+        DeploymentState.Pending,
         DeploymentState.Queued,
         DeploymentState.Building,
         DeploymentState.Deploying,
         DeploymentState.Probing,
+        DeploymentState.Running,
+        DeploymentState.Retrying,
         DeploymentState.Live,
+        DeploymentState.Succeeded,
         DeploymentState.Failed,
         DeploymentState.RollingBack,
         DeploymentState.RolledBack,
@@ -21,17 +25,18 @@ public sealed interface DeploymentState permits
     DeploymentStatus status();
 
     default boolean isTerminal() {
-        return switch (this) {
-            case Live ignored -> true;
-            case Failed ignored -> true;
-            case RolledBack ignored -> true;
-            case Cancelled ignored -> true;
-            case Queued ignored -> false;
-            case Building ignored -> false;
-            case Deploying ignored -> false;
-            case Probing ignored -> false;
-            case RollingBack ignored -> false;
-        };
+        return status().isTerminal();
+    }
+
+    record Pending(Instant createdAt) implements DeploymentState {
+        public Pending {
+            Objects.requireNonNull(createdAt, "createdAt must not be null");
+        }
+
+        @Override
+        public DeploymentStatus status() {
+            return DeploymentStatus.PENDING;
+        }
     }
 
     record Queued(Instant queuedAt) implements DeploymentState {
@@ -96,6 +101,30 @@ public sealed interface DeploymentState permits
         }
     }
 
+    record Running(UUID dagRunId, Instant startedAt) implements DeploymentState {
+        public Running {
+            Objects.requireNonNull(dagRunId, "dagRunId must not be null");
+            Objects.requireNonNull(startedAt, "startedAt must not be null");
+        }
+
+        @Override
+        public DeploymentStatus status() {
+            return DeploymentStatus.RUNNING;
+        }
+    }
+
+    record Retrying(UUID dagRunId, String reason, Instant retryScheduledAt) implements DeploymentState {
+        public Retrying {
+            Objects.requireNonNull(dagRunId, "dagRunId must not be null");
+            Objects.requireNonNull(retryScheduledAt, "retryScheduledAt must not be null");
+        }
+
+        @Override
+        public DeploymentStatus status() {
+            return DeploymentStatus.RETRYING;
+        }
+    }
+
     record Live(String activeUrl, Instant promotedAt) implements DeploymentState {
         public Live {
             if (activeUrl == null || activeUrl.isBlank()) {
@@ -107,6 +136,17 @@ public sealed interface DeploymentState permits
         @Override
         public DeploymentStatus status() {
             return DeploymentStatus.LIVE;
+        }
+    }
+
+    record Succeeded(String activeUrl, Instant finishedAt) implements DeploymentState {
+        public Succeeded {
+            Objects.requireNonNull(finishedAt, "finishedAt must not be null");
+        }
+
+        @Override
+        public DeploymentStatus status() {
+            return DeploymentStatus.SUCCEEDED;
         }
     }
 
