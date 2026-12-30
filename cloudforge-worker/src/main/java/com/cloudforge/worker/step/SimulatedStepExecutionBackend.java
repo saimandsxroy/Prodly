@@ -2,6 +2,7 @@ package com.cloudforge.worker.step;
 
 import com.cloudforge.proto.orchestrator.v1.LogStream;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -16,6 +17,7 @@ import java.util.concurrent.TimeUnit;
  * and stall simulation ({@code SIMULATE_STALL_MS}) for retry/failover verification.
  */
 @Component
+@ConditionalOnProperty(name = "cloudforge.worker.execution-mode", havingValue = "SIMULATED", matchIfMissing = true)
 public class SimulatedStepExecutionBackend implements StepExecutionBackend {
 
     private final long stepLatencyMs;

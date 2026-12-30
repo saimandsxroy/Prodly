@@ -20,8 +20,22 @@ public interface StepExecutionBackend {
             String dagRunId,
             String nodeKey,
             int attempt,
-            Map<String, String> stepParams
+            Map<String, String> stepParams,
+            Map<String, String> envConfig
     ) {
+        public ExecutionRequest(
+                StepExecutor step,
+                String dagRunId,
+                String nodeKey,
+                int attempt,
+                Map<String, String> stepParams) {
+            this(step, dagRunId, nodeKey, attempt, stepParams, Map.of());
+        }
+
+        public ExecutionRequest {
+            stepParams = stepParams == null ? Map.of() : Map.copyOf(stepParams);
+            envConfig = envConfig == null ? Map.of() : Map.copyOf(envConfig);
+        }
     }
 
     record ExecutionOutcome(

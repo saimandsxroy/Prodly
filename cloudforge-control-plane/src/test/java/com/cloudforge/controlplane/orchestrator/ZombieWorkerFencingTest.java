@@ -9,6 +9,7 @@ import com.cloudforge.controlplane.lease.RedisLeaseManager;
 import com.cloudforge.controlplane.repository.DagNodeRepository;
 import com.cloudforge.controlplane.repository.DeploymentRepository;
 import com.cloudforge.proto.orchestrator.v1.ControlPlaneMessage;
+import com.cloudforge.proto.orchestrator.v1.Heartbeat;
 import com.cloudforge.proto.orchestrator.v1.StepResult;
 import com.cloudforge.proto.orchestrator.v1.StepStatus;
 import com.cloudforge.proto.orchestrator.v1.StepType;
@@ -31,6 +32,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -78,6 +81,7 @@ class ZombieWorkerFencingTest extends AbstractIntegrationTest {
                 .build();
         ManagedChannel ch2 = Grpc.newChannelBuilderForAddress("localhost", grpcServer.getBoundPort(), InsecureChannelCredentials.create())
                 .build();
+        ScheduledExecutorService w2HeartbeatExec = Executors.newSingleThreadScheduledExecutor();
 
         try {
             // 1. Connect only worker-1 first so ConsistentHashRing deterministically routes to worker-1 (fencing_token = 1)
@@ -163,8 +167,28 @@ class ZombieWorkerFencingTest extends AbstractIntegrationTest {
                         }
                     });
             w2ObsRef.set(w2Outbound);
-            w2Outbound.onNext(registrationMessage("worker-2"));
+            synchronized (w2Lock) {
+                w2Outbound.onNext(registrationMessage("worker-2"));
+            }
             assertTrue(w2Registered.await(5, TimeUnit.SECONDS));
+
+            // Keep healthy worker-2 sending periodic heartbeats while zombie worker-1 stalls
+            w2HeartbeatExec.scheduleAtFixedRate(() -> {
+                StreamObserver<WorkerMessage> obs = w2ObsRef.get();
+                if (obs != null) {
+                    synchronized (w2Lock) {
+                        obs.onNext(WorkerMessage.newBuilder()
+                                .setWorkerId("worker-2")
+                                .setTraceId(UUID.randomUUID().toString())
+                                .setSentAtEpochMillis(System.currentTimeMillis())
+                                .setHeartbeat(Heartbeat.newBuilder()
+                                        .setWorkerId("worker-2")
+                                        .setActiveTasks(w2Task.get() != null ? 1 : 0)
+                                        .build())
+                                .build());
+                    }
+                }
+            }, 250L, 250L, TimeUnit.MILLISECONDS);
 
             // 4. Wait for watchdog failover -> worker-2 claims fencing_token = 2 -> SUCCEEDED
             assertTrue(w2CompletedTask.await(10, TimeUnit.SECONDS),
@@ -200,6 +224,7 @@ class ZombieWorkerFencingTest extends AbstractIntegrationTest {
             assertEquals("worker-2", finalNode.getAssignedWorkerId());
             assertTrue(leaseManager.findAllActiveLeaseKeys().isEmpty());
         } finally {
+            w2HeartbeatExec.shutdownNow();
             ch1.shutdownNow();
             ch2.shutdownNow();
         }
